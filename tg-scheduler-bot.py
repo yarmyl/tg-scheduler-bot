@@ -14,6 +14,18 @@ from telegram.ext import (
     filters,
 )
 
+import random
+import httpx
+import asyncio
+from httpx_socks import AsyncProxyTransport
+from telegram.request import HTTPXRequest
+
+PROXY_URL = "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
+
+# Глобальные переменные для кеширования списка и хранения текущего прокси
+cached_proxies = []
+current_proxy = None
+
 # Настройка логирования
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -271,9 +283,115 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(help_text, parse_mode="Markdown")
 
 
+async def check_proxy(proxy_addr: str) -> bool:
+    """Быстрая проверка прокси коротким запросом."""
+    proxy_url = f"socks5://{proxy_addr}"
+    transport = AsyncProxyTransport.from_url(proxy_url)
+    try:
+        # Пытаемся постучаться на базовый домен Telegram, таймаут всего 2.5 секунды
+        async with httpx.AsyncClient(transport=transport, timeout=2.5) as client:
+            response = await client.get("https://telegram.org", follow_redirects=True)
+            return response.status_code in [200, 404] # 404 тоже ок, главное что сервер ответил
+    except Exception:
+        return False
+
+async def fetch_proxies() -> list:
+    """Скачивает свежий список прокси и фильтрует живые."""
+    global cached_proxies
+    logger.info("Обновление списка прокси с GitHub...")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(PROXY_URL)
+            if response.status_code == 200:
+                raw_proxies = [line.strip() for line in response.text.splitlines() if line.strip()]
+                
+                # Берем случайные 30 штук из списка для быстрой проверки, чтобы не пинговать всю тысячу
+                random.shuffle(raw_proxies)
+                candidates = raw_proxies[:30]
+                
+                logger.info("Запуск быстрой проверки кандидатов...")
+                # Проверяем кандидатов параллельно (асинхронно)
+                tasks = [check_proxy(p) for p in candidates]
+                results = await asyncio.gather(*tasks)
+                
+                # Собираем только те, которые прошли проверку
+                working_proxies = [candidates[i] for i, is_working in enumerate(results) if is_working]
+                
+                if working_proxies:
+                    cached_proxies = working_proxies
+                    logger.info(f"Успешно найдено {len(working_proxies)} живых прокси.")
+                    return working_proxies
+                else:
+                    # Если живых среди выборки не нашли, временно оставляем всю выборку, чтобы было из чего перебирать
+                    cached_proxies = candidates
+                    logger.warning("Живых прокси с быстрым пингом не найдено, взят резервный пул кандидатов.")
+                    return cached_proxies
+    except Exception as e:
+        logger.error(f"Не удалось скачать список прокси: {e}")
+    
+    return cached_proxies
+
+class ProxyRotatingClient(HTTPXRequest):
+    """
+    Кастомный HTTP-клиент с ускоренным сбросом зависших прокси.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._update_proxy_transport()
+
+    def _update_proxy_transport(self):
+        """Обновляет транспорт httpx."""
+        global current_proxy, cached_proxies
+        if not current_proxy and cached_proxies:
+            current_proxy = random.choice(cached_proxies)
+            
+        if current_proxy:
+            logger.info(f"Установлен SOCKS5 прокси: {current_proxy}")
+            proxy_url = f"socks5://{current_proxy}"
+            transport = AsyncProxyTransport.from_url(proxy_url)
+            # Ставим жесткий таймаут в 3.5 секунды на чтение/запись, чтобы бот не висел по 5-10 секунд на мертвом прокси
+            self._client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(3.5, connect=3.5))
+        else:
+            logger.warning("Прокси отсутствует, подключение напрямую...")
+
+    async def do_request(self, *args, **kwargs):
+        global current_proxy, cached_proxies
+        
+        max_retries = 5000  # Увеличиваем количество попыток, так как проверка отсекает большинство плохих
+        
+        for attempt in range(1, max_retries + 1):
+            try:
+                if not cached_proxies:
+                    await fetch_proxies()
+                    self._update_proxy_transport()
+                    
+                return await super().do_request(*args, **kwargs)
+                
+            except (httpx.NetworkError, httpx.TimeoutException, Exception) as e:
+                logger.warning(f"[Ротация {attempt}/{max_retries}] Ошибка текущего прокси {current_proxy}: {type(e).__name__}")
+                
+                # Если это был таймаут или сетевой сбой, не скачиваем каждый раз список заново (это долго),
+                # а сначала просто пробуем выбрать другой адрес из уже скачанного пула
+                if len(cached_proxies) > 1 and current_proxy in cached_proxies:
+                    cached_proxies.remove(current_proxy) # Удаляем плохой прокси из текущего пула
+                
+                # Если пул опустел или попыток уже много, обновляем базу с GitHub
+                if not cached_proxies or attempt % 3 == 0:
+                    await fetch_proxies()
+                
+                if cached_proxies:
+                    current_proxy = random.choice(cached_proxies)
+                    self._update_proxy_transport()
+                
+                if attempt == max_retries:
+                    logger.error("Все 10 попыток ротации прокси провалены.")
+                    raise e
+
+
 def main():
+    rotating_request_client = ProxyRotatingClient()
     # Инициализируем бота и приложение
-    application = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).request(rotating_request_client).build()
 
     # Добавляем обработчик команды /status
     application.add_handler(CommandHandler("status", status_command))
