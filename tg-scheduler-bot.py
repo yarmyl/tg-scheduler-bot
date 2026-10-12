@@ -289,9 +289,9 @@ async def check_proxy(proxy_addr: str) -> bool:
     transport = AsyncProxyTransport.from_url(proxy_url)
     try:
         # Пытаемся постучаться на базовый домен Telegram, таймаут всего 2.5 секунды
-        async with httpx.AsyncClient(transport=transport, timeout=2.5) as client:
+        async with httpx.AsyncClient(transport=transport, timeout=10) as client:
             response = await client.get("https://telegram.org", follow_redirects=True)
-            return response.status_code in [200, 404] # 404 тоже ок, главное что сервер ответил
+            return response.status_code in [200, 404, 302] # 404 тоже ок, главное что сервер ответил
     except Exception:
         return False
 
@@ -350,14 +350,14 @@ class ProxyRotatingClient(HTTPXRequest):
             proxy_url = f"socks5://{current_proxy}"
             transport = AsyncProxyTransport.from_url(proxy_url)
             # Ставим жесткий таймаут в 3.5 секунды на чтение/запись, чтобы бот не висел по 5-10 секунд на мертвом прокси
-            self._client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(3.5, connect=3.5))
+            self._client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(10, connect=10))
         else:
             logger.warning("Прокси отсутствует, подключение напрямую...")
 
     async def do_request(self, *args, **kwargs):
         global current_proxy, cached_proxies
         
-        max_retries = 5000  # Увеличиваем количество попыток, так как проверка отсекает большинство плохих
+        max_retries = 10  # Увеличиваем количество попыток, так как проверка отсекает большинство плохих
         
         for attempt in range(1, max_retries + 1):
             try:
