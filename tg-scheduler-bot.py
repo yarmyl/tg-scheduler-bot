@@ -290,7 +290,7 @@ async def check_proxy(proxy_addr: str) -> bool:
     try:
         # Пытаемся постучаться на базовый домен Telegram, таймаут всего 2.5 секунды
         async with httpx.AsyncClient(transport=transport, timeout=10) as client:
-            response = await client.get("https://telegram.org", follow_redirects=True)
+            response = await client.get("https://api.telegram.org", follow_redirects=True)
             return response.status_code in [200, 404, 302] # 404 тоже ок, главное что сервер ответил
     except Exception:
         return False
